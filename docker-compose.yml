@@ -1,0 +1,113 @@
+# Full stack: Kafka (KRaft, official Apache image) + API + 3 consumers + web UI.
+# From repo root: docker compose up --build
+#
+# Bitnami images (docker.io/bitnami/*) often 404 as of late 2025; this file uses apache/kafka instead.
+#
+# App URLs:
+#   Dashboard: http://localhost:8080
+#   API (direct): http://localhost:8000
+#
+# Host tools: bootstrap localhost:9092 (PLAINTEXT). Containers: kafka:29092 (INTERNAL).
+
+services:
+  kafka:
+    image: docker.io/apache/kafka:4.0.2
+    hostname: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+  kafka-init:
+    image: docker.io/apache/kafka:4.0.2
+    restart: "no"
+    depends_on:
+      - kafka
+    entrypoint: ["/bin/bash", "-lc"]
+    command: |
+      set -e
+      echo "Waiting for Kafka..."
+      for i in $$(seq 1 60); do
+        /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 >/dev/null 2>&1 && break
+        sleep 2
+      done
+      for topic in events.tasks events.general events.analytics events.notifications events.dlq events.processed; do
+        /opt/kafka/bin/kafka-topics.sh --create --if-not-exists --topic "$$topic" --bootstrap-server kafka:29092 --partitions 1 --replication-factor 1
+      done
+      /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafka:29092
+      echo "Topics ready."
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      REDIS_URL: ${REDIS_URL:-}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  task-processor:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "consumers.task_processor.main"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      REDIS_URL: ${REDIS_URL:-}
+      SIMULATE_TASK_FAILURE_RATE: ${SIMULATE_TASK_FAILURE_RATE:-0}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  analytics:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "consumers.analytics.main"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      REDIS_URL: ${REDIS_URL:-}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  notification:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "consumers.notification.main"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      REDIS_URL: ${REDIS_URL:-}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+    restart: unless-stopped

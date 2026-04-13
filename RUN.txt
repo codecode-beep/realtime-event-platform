@@ -1,0 +1,196 @@
+How to run this project (simple steps)
+=====================================
+
+You need Kafka running first. If Kafka is down, the API and consumers will not work properly.
+
+🟢 Step 1 — Start Kafka and create topics (once)
+
+   You need a broker reachable at localhost:9092 (unless you change KAFKA_BOOTSTRAP_SERVERS).
+   Topic names must match exactly (same as backend/shared/kafka/topics.py):
+
+     events.tasks
+     events.general
+     events.analytics
+     events.notifications
+     events.dlq
+     events.processed
+
+   --- Option A (easiest if you have Docker): Bitnami Zookeeper + Kafka ---
+
+   1) In an empty folder, create docker-compose.yml:
+
+   version: '3'
+
+   services:
+     zookeeper:
+       image: bitnami/zookeeper:latest
+       environment:
+         - ALLOW_ANONYMOUS_LOGIN=yes
+       ports:
+         - "2181:2181"
+
+     kafka:
+       image: bitnami/kafka:latest
+       ports:
+         - "9092:9092"
+       environment:
+         - KAFKA_CFG_ZOOKEEPER_CONNECT=zookeeper:2181
+         - ALLOW_PLAINTEXT_LISTENER=yes
+         - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092
+         - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092
+       depends_on:
+         - zookeeper
+
+   2) Start:
+
+   docker compose up -d
+   (Older Docker: docker-compose up -d)
+
+   3) Check:
+
+   docker ps
+   You should see kafka and zookeeper containers.
+
+   4) Create topics (inside the Kafka container). Get the real container name:
+
+   docker ps
+
+   Then (replace KAFKA_CONTAINER with the name from docker ps):
+
+   docker exec -it KAFKA_CONTAINER bash
+
+   If kafka-topics.sh is not on PATH, try the full path, e.g.:
+
+   /opt/bitnami/kafka/bin/kafka-topics.sh
+
+   Create each topic (same bootstrap-server inside the container):
+
+   kafka-topics.sh --create --topic events.tasks --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+   kafka-topics.sh --create --topic events.general --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+   kafka-topics.sh --create --topic events.analytics --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+   kafka-topics.sh --create --topic events.notifications --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+   kafka-topics.sh --create --topic events.dlq --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+   kafka-topics.sh --create --topic events.processed --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+
+   List to verify:
+
+   kafka-topics.sh --list --bootstrap-server localhost:9092
+
+   You should see all 6 topics.
+
+   Tips: Pin image tags instead of :latest for a stable setup. Your app .env can stay KAFKA_BOOTSTRAP_SERVERS=localhost:9092.
+
+   --- Option B ---
+
+   Any other Kafka install is fine as long as the broker is on localhost:9092 (or you point .env at your host:port) and the six topics above exist.
+
+🟢 Step 2 — Start the backend API
+
+   Open a terminal:
+
+   cd backend
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements.txt
+   cp sample.env .env
+
+   Optional but good: edit .env
+   • KAFKA_BOOTSTRAP_SERVERS — where your broker is (default localhost:9092)
+   • REDIS_URL — if you use Redis, metrics line up across all processes better
+
+   Start the API:
+
+   PYTHONPATH=. .venv/bin/uvicorn api_gateway.main:app --host 0.0.0.0 --port 8000 --reload
+
+   ✅ Backend should be at: http://127.0.0.1:8000
+
+   Note: the Python folder is named api_gateway (underscore). That is normal for Python imports.
+
+🟢 Step 3 — Start the three consumers (very important)
+
+   These read from Kafka and do the real work. Use three separate terminals.
+   In each one:
+
+   cd backend
+
+   Terminal 1:
+   PYTHONPATH=. .venv/bin/python -m consumers.task_processor.main
+
+   Terminal 2:
+   PYTHONPATH=. .venv/bin/python -m consumers.analytics.main
+
+   Terminal 3:
+   PYTHONPATH=. .venv/bin/python -m consumers.notification.main
+
+   Leave them running. You should see JSON log lines in the console when events flow.
+
+🟢 Step 4 — Start the frontend dashboard
+
+   Open another terminal:
+
+   cd frontend
+   npm install
+   npm run dev
+
+   ✅ Open in the browser: http://127.0.0.1:5173
+
+   Vite is set up to proxy /events, /health, and /metrics to port 8000 for you.
+
+🟢 Step 5 — Quick checks (sanity test)
+
+   Health:
+
+   curl http://127.0.0.1:8000/health
+
+   Metrics (first lines are enough):
+
+   curl http://127.0.0.1:8000/metrics | head
+
+🟢 Step 6 — Send a test event
+
+   The API expects: event_type, user_id, and payload (JSON object).
+
+   curl -X POST http://127.0.0.1:8000/events \
+     -H "Content-Type: application/json" \
+     -d '{"event_type":"TASK_CREATED","user_id":"user_1","payload":{"task_id":"123","priority":"high"}}'
+
+   You should see something like: {"event_id":"...","status":"queued"}
+
+   Then check:
+   • Dashboard — should update after a few seconds
+   • http://127.0.0.1:8000/events/recent — processed events
+   • http://127.0.0.1:8000/metrics — counters move when consumers run
+
+🟢 Optional — stress the DLQ (task failures)
+
+   In backend/.env add something like:
+
+   SIMULATE_TASK_FAILURE_RATE=0.1
+
+   Restart the task_processor consumer. Some task events may land in the DLQ topic and show in the dashboard DLQ panel.
+
+---
+🐳 All-in-one with Docker (optional)
+
+   From the repo root (where docker-compose.yml lives):
+
+   docker compose up --build
+
+   Requires Docker Compose v2.20+ (for “wait until kafka-init finished”).
+
+   What starts:
+   • Zookeeper + Kafka (host: localhost:9092 for tools; containers use kafka:29092)
+   • One-shot job creates the six topics
+   • API on http://localhost:8000
+   • Task, analytics, notification consumers
+   • Web UI on http://localhost:8080 (nginx proxies /events, /health, /metrics to the API)
+
+   Optional env when you run compose:
+
+   REDIS_URL=redis://host.docker.internal:6379 SIMULATE_TASK_FAILURE_RATE=0.05 docker compose up --build
+
+   Stop:
+
+   docker compose down
+
+---
+Tip: set REDIS_URL in .env when you have Redis, so ingested/processed/failed counts and per-type stats stay consistent across the API and all consumer processes.
